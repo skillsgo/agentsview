@@ -33,6 +33,8 @@ var agentContentReferences = []agentContentReference{
 const (
 	agentContentCompressionWorkers  = 4
 	agentContentEncoderPoolCapacity = 4
+	agentContentLookupBatchSize     = 400
+	agentContentCompressionMinSize  = 256
 )
 
 var agentContentEncoderPool = make(
@@ -242,11 +244,13 @@ func putAgentContentsTx(tx *sql.Tx, inputs []agentContentInput) error {
 		defer projectObject.Close()
 	}
 
+	existingIDs, err := lookupAgentContentIDsTx(tx, objects)
+	if err != nil {
+		return err
+	}
 	missing := make([]*agentContentObject, 0, len(objects))
 	for _, object := range objects {
-		var id int64
-		err := selectObject.QueryRow(object.digest[:]).Scan(&id)
-		if err == nil {
+		if id, found := existingIDs[object.digest]; found {
 			if _, err := reserveObject.Exec(
 				object.references, object.searchable, id,
 			); err != nil {
@@ -260,10 +264,9 @@ func putAgentContentsTx(tx *sql.Tx, inputs []agentContentInput) error {
 			assignAgentContentTargets(object.targets, id)
 			continue
 		}
-		if err != sql.ErrNoRows {
-			return fmt.Errorf("looking up Agent content: %w", err)
-		}
-		object.raw = []byte(object.content)
+		object.raw = unsafe.Slice(
+			unsafe.StringData(object.content), len(object.content),
+		)
 		missing = append(missing, object)
 	}
 	if err := compressAgentContentObjects(missing); err != nil {
@@ -297,14 +300,71 @@ func putAgentContentsTx(tx *sql.Tx, inputs []agentContentInput) error {
 	return nil
 }
 
+// lookupAgentContentIDsTx resolves a session's unique bodies in bounded SQL
+// batches. Cold imports commonly contain hundreds of bodies per session; one
+// point query per body otherwise dominates SQLite crossings before compression
+// or inserts begin.
+func lookupAgentContentIDsTx(
+	tx *sql.Tx, objects []*agentContentObject,
+) (map[[sha256.Size]byte]int64, error) {
+	ids := make(map[[sha256.Size]byte]int64, len(objects))
+	for start := 0; start < len(objects); start += agentContentLookupBatchSize {
+		end := min(start+agentContentLookupBatchSize, len(objects))
+		args := make([]any, end-start)
+		for i, object := range objects[start:end] {
+			args[i] = object.digest[:]
+		}
+		rows, err := tx.Query(
+			"SELECT id, digest FROM content_objects WHERE digest IN ("+
+				strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")+")",
+			args...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("looking up Agent content batch: %w", err)
+		}
+		for rows.Next() {
+			var id int64
+			var digest []byte
+			if err := rows.Scan(&id, &digest); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scanning Agent content batch: %w", err)
+			}
+			if len(digest) != sha256.Size {
+				rows.Close()
+				return nil, fmt.Errorf("scanning Agent content batch: invalid digest length %d", len(digest))
+			}
+			var key [sha256.Size]byte
+			copy(key[:], digest)
+			ids[key] = id
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("iterating Agent content batch: %w", err)
+		}
+		rows.Close()
+	}
+	return ids, nil
+}
+
 func compressAgentContentObjects(objects []*agentContentObject) error {
 	if len(objects) == 0 {
 		return nil
 	}
-	jobs := make(chan *agentContentObject, len(objects))
-	errs := make(chan error, min(agentContentCompressionWorkers, len(objects)))
+	compressible := make([]*agentContentObject, 0, len(objects))
+	for _, object := range objects {
+		if len(object.raw) < agentContentCompressionMinSize {
+			object.codec, object.payload = contentCodecRaw, object.raw
+			continue
+		}
+		compressible = append(compressible, object)
+	}
+	if len(compressible) == 0 {
+		return nil
+	}
+	jobs := make(chan *agentContentObject, len(compressible))
+	errs := make(chan error, min(agentContentCompressionWorkers, len(compressible)))
 	var workers sync.WaitGroup
-	for range min(agentContentCompressionWorkers, len(objects)) {
+	for range min(agentContentCompressionWorkers, len(compressible)) {
 		workers.Go(func() {
 			encoder, err := acquireAgentContentEncoder()
 			if err != nil {
@@ -317,7 +377,7 @@ func compressAgentContentObjects(objects []*agentContentObject) error {
 			}
 		})
 	}
-	for _, object := range objects {
+	for _, object := range compressible {
 		jobs <- object
 	}
 	close(jobs)

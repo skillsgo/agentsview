@@ -232,7 +232,8 @@ func (b *codexSessionBuilder) incrementalSeed() codexIncrementalSeed {
 func (b *codexSessionBuilder) processLine(
 	line string,
 ) (skip bool) {
-	tsStr := gjson.Get(line, "timestamp").Str
+	root := gjson.Parse(line)
+	tsStr := root.Get("timestamp").Str
 	ts := parseTimestamp(tsStr)
 	if ts.IsZero() {
 		if tsStr != "" {
@@ -245,9 +246,9 @@ func (b *codexSessionBuilder) processLine(
 		b.endedAt = ts
 	}
 
-	payload := gjson.Get(line, "payload")
+	payload := root.Get("payload")
 
-	switch gjson.Get(line, "type").Str {
+	switch root.Get("type").Str {
 	case codexTypeSessionMeta:
 		if b.forkGate.suppressesSessionMeta(payload) {
 			// A forked rollout replays the parent's session_meta
