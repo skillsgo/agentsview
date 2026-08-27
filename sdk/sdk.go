@@ -32,6 +32,7 @@ type Archive struct {
 type BackgroundSyncOptions struct {
 	Debounce     time.Duration
 	PollInterval time.Duration
+	OnProgress   func(SyncProgress)
 	OnComplete   func(SyncResult, error)
 }
 
@@ -120,12 +121,51 @@ func (a *Archive) Close() error {
 	return err
 }
 func (a *Archive) Sync(ctx context.Context) (SyncResult, error) {
+	return a.SyncWithProgress(ctx, nil)
+}
+
+// SyncWithProgress runs one archive sync and reports phase-local progress.
+// A callback panic is contained so presentation code cannot abort archive
+// persistence.
+func (a *Archive) SyncWithProgress(
+	ctx context.Context, onProgress func(SyncProgress),
+) (SyncResult, error) {
 	if err := a.ready(); err != nil {
 		return SyncResult{}, err
 	}
-	s := a.engine.SyncAll(ctx, nil)
+	s := a.engine.SyncAll(ctx, safeProgressCallback(onProgress))
 	r := SyncResult{s.TotalSessions, s.Synced, s.Skipped, s.Failed, s.Tombstoned, s.Aborted, append([]string(nil), s.Warnings...)}
 	return r, ctx.Err()
+}
+
+func safeProgressCallback(callback func(SyncProgress)) avsync.ProgressFunc {
+	if callback == nil {
+		return nil
+	}
+	return func(progress avsync.Progress) {
+		defer func() { _ = recover() }()
+		callback(syncProgress(progress))
+	}
+}
+
+func syncProgress(progress avsync.Progress) SyncProgress {
+	return SyncProgress{
+		Phase:           string(progress.Phase),
+		Detail:          progress.Detail,
+		Hint:            progress.Hint,
+		Resync:          progress.Resync,
+		StartedAt:       progress.StartedAt,
+		UpdatedAt:       progress.UpdatedAt,
+		Stalled:         progress.Stalled,
+		CurrentProject:  progress.CurrentProject,
+		ProjectsTotal:   progress.ProjectsTotal,
+		ProjectsDone:    progress.ProjectsDone,
+		SessionsTotal:   progress.SessionsTotal,
+		SessionsDone:    progress.SessionsDone,
+		MessagesIndexed: progress.MessagesIndexed,
+		BytesDone:       progress.BytesDone,
+		BytesTotal:      progress.BytesTotal,
+	}
 }
 
 // StartBackgroundSync starts one concurrent initial archive sync, collects
@@ -220,7 +260,7 @@ func (a *Archive) runBackgroundGeneration(
 	if err := watcher.StartCollecting(); err != nil {
 		return false, fmt.Errorf("sdk: start archive watcher: %w", err)
 	}
-	result, err := a.Sync(ctx)
+	result, err := a.SyncWithProgress(ctx, options.OnProgress)
 	notify(result, err)
 	if err != nil {
 		return false, err
@@ -237,7 +277,7 @@ func (a *Archive) runBackgroundGeneration(
 		case <-watcher.Done():
 			return reachedRunning, errors.New("sdk: archive watcher stopped unexpectedly")
 		case <-ticker.C:
-			result, err = a.Sync(ctx)
+			result, err = a.SyncWithProgress(ctx, options.OnProgress)
 			notify(result, err)
 			if err != nil {
 				return reachedRunning, err
