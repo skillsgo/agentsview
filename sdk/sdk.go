@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/skillsgo/agentsview/internal/config"
 	"github.com/skillsgo/agentsview/internal/db"
 	"github.com/skillsgo/agentsview/internal/parser"
@@ -23,10 +24,12 @@ type Config struct {
 	DisabledAgents []string
 }
 type Archive struct {
-	db      *db.DB
-	engine  *avsync.Engine
-	service service.SessionService
-	roots   []string
+	db         *db.DB
+	engine     *avsync.Engine
+	service    service.SessionService
+	roots      []string
+	writerLock *flock.Flock
+	writerGate chan struct{}
 }
 
 type BackgroundSyncOptions struct {
@@ -74,9 +77,18 @@ func Open(c Config) (*Archive, error) {
 		machine = d.LocalMachineName
 	}
 	d.DisabledAgents = disabled
+	writerLock := flock.New(archiveWriterLockPath(c.DatabasePath))
+	if err := writerLock.Lock(); err != nil {
+		return nil, fmt.Errorf("sdk: lock archive writer: %w", err)
+	}
 	database, err := db.Open(c.DatabasePath)
+	unlockErr := writerLock.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("sdk: open archive: %w", err)
+	}
+	if unlockErr != nil {
+		_ = database.Close()
+		return nil, fmt.Errorf("sdk: unlock archive writer: %w", unlockErr)
 	}
 	engine := avsync.NewEngine(database, avsync.EngineConfig{AgentDirs: d.AgentDirs, SourceMachines: d.SourceMachines, DisabledAgents: disabled, Machine: machine, BlockedResultCategories: d.ResultContentBlockedCategories, ProviderFactories: d.LocalProviderFactories()})
 	var roots []string
@@ -94,7 +106,20 @@ func Open(c Config) (*Archive, error) {
 			roots = append(roots, dir)
 		}
 	}
-	return &Archive{database, engine, service.NewDirectBackend(database, engine), roots}, nil
+	writerGate := make(chan struct{}, 1)
+	writerGate <- struct{}{}
+	return &Archive{
+		db:         database,
+		engine:     engine,
+		service:    service.NewDirectBackend(database, engine),
+		roots:      roots,
+		writerLock: writerLock,
+		writerGate: writerGate,
+	}, nil
+}
+
+func archiveWriterLockPath(databasePath string) string {
+	return databasePath + ".writer.lock"
 }
 func knownAgent(name string) (parser.AgentType, bool) {
 	want := parser.AgentType(strings.ToLower(strings.TrimSpace(name)))
@@ -133,9 +158,34 @@ func (a *Archive) SyncWithProgress(
 	if err := a.ready(); err != nil {
 		return SyncResult{}, err
 	}
+	release, err := a.acquireWriter(ctx)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	defer release()
 	s := a.engine.SyncAll(ctx, safeProgressCallback(onProgress))
 	r := SyncResult{s.TotalSessions, s.Synced, s.Skipped, s.Failed, s.Tombstoned, s.Aborted, append([]string(nil), s.Warnings...)}
 	return r, ctx.Err()
+}
+
+func (a *Archive) acquireWriter(ctx context.Context) (func(), error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-a.writerGate:
+	}
+	locked, err := a.writerLock.TryLockContext(ctx, 100*time.Millisecond)
+	if err != nil || !locked {
+		a.writerGate <- struct{}{}
+		if err != nil {
+			return nil, fmt.Errorf("sdk: lock archive writer: %w", err)
+		}
+		return nil, ctx.Err()
+	}
+	return func() {
+		_ = a.writerLock.Unlock()
+		a.writerGate <- struct{}{}
+	}, nil
 }
 
 func safeProgressCallback(callback func(SyncProgress)) avsync.ProgressFunc {

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/skillsgo/agentsview/internal/parser"
 	"github.com/stretchr/testify/require"
 )
@@ -26,6 +27,57 @@ func TestOpenAndClose(t *testing.T) {
 	require.NoError(t, e)
 	require.Zero(t, p.Total)
 	require.NoError(t, a.Close())
+}
+
+func TestOpenWaitsForAnotherArchiveWriter(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	root := t.TempDir()
+	lock := flock.New(databasePath + ".writer.lock")
+	require.NoError(t, lock.Lock())
+	t.Cleanup(func() { _ = lock.Unlock() })
+
+	type result struct {
+		archive *Archive
+		err     error
+	}
+	opened := make(chan result, 1)
+	go func() {
+		archive, err := Open(isolatedConfig(databasePath, root))
+		opened <- result{archive: archive, err: err}
+	}()
+	select {
+	case <-opened:
+		t.Fatal("Open bypassed another archive writer")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, lock.Unlock())
+	got := <-opened
+	require.NoError(t, got.err)
+	require.NoError(t, got.archive.Close())
+}
+
+func TestSyncWaitsForAnotherArchiveWriter(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	archive, err := Open(isolatedConfig(databasePath, t.TempDir()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = archive.Close() })
+
+	lock := flock.New(databasePath + ".writer.lock")
+	require.NoError(t, lock.Lock())
+	t.Cleanup(func() { _ = lock.Unlock() })
+
+	synced := make(chan error, 1)
+	go func() {
+		_, syncErr := archive.Sync(t.Context())
+		synced <- syncErr
+	}()
+	select {
+	case <-synced:
+		t.Fatal("Sync bypassed another archive writer")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, lock.Unlock())
+	require.NoError(t, <-synced)
 }
 
 func TestBackgroundSyncCompletesInitialPass(t *testing.T) {
