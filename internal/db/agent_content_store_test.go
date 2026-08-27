@@ -63,6 +63,20 @@ func TestAgentContentEncoderPoolReusesHighestLevelEncoder(t *testing.T) {
 	releaseAgentContentEncoder(reused)
 }
 
+func TestCompressAgentContentObjectsSkipsTinyBodies(t *testing.T) {
+	tiny := []byte("tiny body")
+	large := make([]byte, agentContentCompressionMinSize*2)
+	for i := range large {
+		large[i] = 'a'
+	}
+	objects := []*agentContentObject{{raw: tiny}, {raw: large}}
+	require.NoError(t, compressAgentContentObjects(objects))
+	assert.Equal(t, contentCodecRaw, objects[0].codec)
+	assert.Equal(t, tiny, objects[0].payload)
+	assert.Equal(t, contentCodecZstd, objects[1].codec)
+	assert.Less(t, len(objects[1].payload), len(large))
+}
+
 type schemaQueryer interface {
 	Query(string, ...any) (*sql.Rows, error)
 }
